@@ -1,0 +1,40 @@
+# Pinned inputs. fetch.py refuses to use a file whose sha256 differs.
+sources:
+  adm1:
+    description: India state (ADM1) boundaries, geoBoundaries gbOpen snapshot
+    url: https://www.geoboundaries.org/data/snapshots/1c423398df24ddf6e730b116567d2181c9782778d0459c3f3b76ca2f9f12b6bc/gbOpen/IND/ADM1/geoBoundaries-IND-ADM1.geojson
+    filename: geoBoundaries-IND-ADM1.geojson
+    sha256: dd6318049544f0d13df2c66a53698e98be4f8b08c13916cce31933cf08dd4c40
+    licence: CC BY 2.5 IN
+    credit: "geoBoundaries (Runfola et al. 2020), boundaries originally from DataMeet (2011)"
+    homepage: https://www.geoboundaries.org/
+  ac:
+    description: India assembly constituencies, 2008 delimitation (DataMeet maps). Only UP and Bihar are used; the Lok Sabha seats are derived from PC_NO
+    label: datameet-ac
+    commit: b3fbbde595310b397a55d718e0958ce249a4fa1f
+    files:
+      - filename: India_AC.shp
+        url: https://raw.githubusercontent.com/datameet/maps/b3fbbde595310b397a55d718e0958ce249a4fa1f/assembly-constituencies/India_AC.shp
+        sha256: 0e89b00a228b5500d0f7802492c615c34dcb67f72acaf6ec4a66575df0e31e70
+      - filename: India_AC.shx
+        url: https://raw.githubusercontent.com/datameet/maps/b3fbbde595310b397a55d718e0958ce249a4fa1f/assembly-constituencies/India_AC.shx
+        sha256: a3149ac8f825771df09a6a956a485059cbba7d28eabfdf35b8b02d41c6d88561
+      - filename: India_AC.dbf
+        url: https://raw.githubusercontent.com/datameet/maps/b3fbbde595310b397a55d718e0958ce249a4fa1f/assembly-constituencies/India_AC.dbf
+        sha256: 687d2487d4aec89a7371bd06e2a7f9566dd2df1dd6e6d8289adc4a0501b2c1fd
+      - filename: India_AC.prj
+        url: https://raw.githubusercontent.com/datameet/maps/b3fbbde595310b397a55d718e0958ce249a4fa1f/assembly-constituencies/India_AC.prj
+        sha256: 98aaf3d1c0ecadf1a424a4536de261c3daf4e373697cb86c40c43b989daf52eb
+    licence: CC BY 2.5 IN
+    credit: "DataMeet community maps project, assembly constituencies (CC BY 2.5 India)"
+    homepage: https://github.com/datameet/maps
+  # A check only: never read by the app, shipped or displayed. Its licence is not stated. Fetched on request with
+  # `python data/fetch.py --only pc_check`, and used by `python -m hexmander.geo.pc_check`.
+  pc_check:
+    description: ECI-derived Lok Sabha constituency outlines (simplified), used only to check the PC_NO of each AC
+    optional: true
+    url: https://gist.githubusercontent.com/planemad/1e2b63f6b9806970db749f19980ffd25/raw/d0b13d1b8df9c4f9b88e16de1271661ff6b64923/india_pc_2024_simplified.geojson
+    filename: india_pc_2024_simplified.geojson
+    sha256: 566b14491577862478851fb2c1bd41d9730f90c170093137af983114a2669223
+    licence: not stated
+    homepage: https://gist.github.com/planemad/1e2b63f6b9806970db749f19980ffd25

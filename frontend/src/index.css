@@ -1,0 +1,58 @@
+@import 'tailwindcss';
+
+@theme {
+  --color-paper: #f4f2ed;
+  --color-ink: #1c2024;
+  --color-ink-muted: #565b61;
+  --color-rule: #cfcabd;
+  --color-up: #c2410c;
+  --color-br: #0e7490;
+  --color-alert: #9f1239;
+
+  --font-sans: system-ui, -apple-system, 'Segoe UI', Roboto, 'Noto Sans', sans-serif;
+  --font-mono: ui-monospace, 'SF Mono', 'Cascadia Mono', Menlo, Consolas, monospace;
+  --radius-ctl: 4px;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+  body {
+    @apply bg-paper font-sans text-ink antialiased;
+  }
+  button,
+  label,
+  summary,
+  select,
+  a[href],
+  input[type='radio'],
+  input[type='checkbox'],
+  input[type='range'] {
+    cursor: pointer;
+  }
+  button:disabled,
+  select:disabled,
+  input:disabled,
+  input:disabled + span {
+    cursor: not-allowed;
+  }
+  label:has(input:disabled) {
+    cursor: not-allowed;
+  }
+  summary {
+    list-style-position: inside;
+  }
+  :focus-visible {
+    outline: 2px solid var(--color-ink);
+    outline-offset: 2px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    transition-duration: 0s !important;
+  }
+}

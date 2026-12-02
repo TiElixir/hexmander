@@ -1,0 +1,121 @@
+name: hexmander
+
+x-backend: &backend
+  build:
+    context: ./backend
+  image: hexmander-backend
+  user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+  working_dir: /app/backend
+  volumes:
+    - .:/app
+  environment:
+    HOME: /tmp
+    HEXMANDER_DATABASE_URL: postgresql://${POSTGRES_USER:-hexmander}:${POSTGRES_PASSWORD:-hexmander}@db:5432/${POSTGRES_DB:-hexmander}
+    HEXMANDER_REDIS_URL: redis://redis:6379/0
+    HEXMANDER_H3_RESOLUTION: ${HEXMANDER_H3_RESOLUTION:-}
+
+services:
+  db:
+    build:
+      context: ./docker/db
+    image: hexmander-db
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-hexmander}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-hexmander}
+      POSTGRES_DB: ${POSTGRES_DB:-hexmander}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "127.0.0.1:6379:6379"
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  init:
+    <<: *backend
+    command: >
+      sh -c "python -m hexmander.migrate
+      && python /app/data/fetch.py
+      && python -m hexmander.bootstrap"
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: "no"
+
+  api:
+    <<: *backend
+    command: uvicorn hexmander.api.main:app --host 0.0.0.0 --port 8000 --reload --reload-dir /app/backend/src
+    ports:
+      - "127.0.0.1:8000:8000"
+    depends_on:
+      init:
+        condition: service_completed_successfully
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  worker:
+    <<: *backend
+    command: arq hexmander.worker.settings.WorkerSettings
+    depends_on:
+      init:
+        condition: service_completed_successfully
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "arq", "--check", "hexmander.worker.settings.WorkerSettings"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  frontend:
+    build:
+      context: ./frontend
+    image: hexmander-frontend
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    working_dir: /app/frontend
+    command: vite --host 0.0.0.0 --port 5173
+    environment:
+      HOME: /tmp
+      VITE_API_TARGET: http://api:8000
+    volumes:
+      - ./frontend:/app/frontend
+    ports:
+      - "127.0.0.1:5173:5173"
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:5173/').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+
+volumes:
+  pgdata:
+  redisdata:

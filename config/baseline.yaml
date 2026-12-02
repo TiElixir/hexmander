@@ -1,0 +1,18 @@
+# Corrections to the DataMeet assembly-constituency file when building the real-boundary baseline plans.
+#
+# pc_overrides: {state code: [{ac_no, pc_no, evidence}]} moves one assembly constituency to another Lok Sabha seat
+# (PC_NO is the number in the file's own state numbering). An override needs evidence from a second source; leave the
+# data as it is when the evidence is unclear. A state with an override stores both its plans under a source label that
+# ends in "+pc-overrides", so the corrected and the uncorrected plans can never be mistaken for each other.
+# Check the evidence again with: python data/fetch.py --only pc_check && python -m hexmander.geo.pc_check
+pc_overrides:
+  UP:
+    # Noorpur (AC 24) is filed under Moradabad (PC 6), which then has 6 assembly constituencies and Nagina (PC 5) only 4.
+    # The ECI-derived 2024 Lok Sabha outlines (gist planemad/1e2b63f6b9806970db749f19980ffd25, pinned in
+    # data/sources.yaml as pc_check) put 93.5% of the Noorpur polygon inside Nagina and 1.7% inside Moradabad. No other
+    # AC in UP or Bihar lies mostly in a different PC than its PC_NO says. With the correction Nagina and Moradabad
+    # have 5 ACs each, and both match their outlines better (IoU 0.76 to 0.90 for Nagina, 0.79 to 0.91 for Moradabad;
+    # see the pc_check report).
+    - ac_no: 24
+      pc_no: 5
+      evidence: "93.5% of the polygon lies inside Nagina in the ECI-derived outlines, 1.7% inside Moradabad"

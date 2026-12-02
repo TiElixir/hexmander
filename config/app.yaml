@@ -1,0 +1,24 @@
+# Any top-level scalar can be overridden by an environment variable HEXMANDER_<KEY>,
+# e.g. HEXMANDER_H3_RESOLUTION=6. Empty values are ignored.
+h3_resolution: 7          # 7 (default) or 6
+island_min_hexes: 20      # non-largest components smaller than this are dropped
+
+database_url: postgresql://hexmander@db:5432/hexmander   # password comes from the environment
+redis_url: redis://redis:6379/0
+
+# State codes are used in the API and in the database. Outline features are selected by shape_iso, never by name.
+# ac_state_name is the exact ST_NAME in the DataMeet constituency file ("UTTARAKHAND" must not match UP). acs and pcs
+# are the constituency counts the 2008 delimitation has; building a baseline plan fails if the file disagrees.
+states:
+  UP:
+    name: Uttar Pradesh
+    shape_iso: IN-UP
+    ac_state_name: UTTAR PRADESH
+    acs: 403
+    pcs: 80
+  BR:
+    name: Bihar
+    shape_iso: IN-BR
+    ac_state_name: BIHAR
+    acs: 243
+    pcs: 40

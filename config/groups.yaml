@@ -1,0 +1,62 @@
+# Defaults for a new voter scenario. Every value here is a PLACEHOLDER chosen as a round number so the model
+# runs; none of it describes a real community, region or election. The user is expected to tune it in the
+# panel or in this file. Changing a value changes the hash of requests that rely on it, so old scenarios stay
+# as they were generated.
+#
+# Population density: `baseline` people per km2 everywhere, plus one Gaussian peak per city.
+#   peak_height  people per km2 added at a city centre (times the city's height_weight)
+#   spread_km    standard deviation of the peak in km (times the city's spread_weight)
+#   noise        sigma of a mean-1 lognormal factor per hex; 0 = smooth
+density:
+  baseline: 400
+  peak_height: 8000
+  spread_km: 10
+  noise: 0.2
+
+# Each group's spatial weight is built from `count` Gaussian clusters placed at seeded random hexes.
+clusters:
+  count: 12
+  spread_km: 25
+
+# false: expected values. true: seeded binomial draws for turnout and vote choice.
+binomial: false
+
+# Groups, in array order. Per group:
+#   share     statewide population share (normalised to sum to 1 before use)
+#   clumping  0 = same share in every hex, 1 = concentrated around the seeded clusters
+#   p_nda     probability that a voter of the group votes NDA; INDIA gets 1 - p_nda
+#   turnout   fraction of the group's population that votes
+#
+# The spread of votes was widened on 2026-12-03 so that borders matter: every p_nda is three times as far from the
+# statewide 0.495 as before (so the statewide share stays 0.495), clumping is 1.5 times as high (at most 0.95), and
+# clusters are more and smaller. All of it is still a placeholder.
+groups:
+  General: {share: 0.20, clumping: 0.6, p_nda: 0.81, turnout: 0.6}
+  OBC:     {share: 0.20, clumping: 0.3, p_nda: 0.51, turnout: 0.6}
+  EBC:     {share: 0.15, clumping: 0.3, p_nda: 0.51, turnout: 0.6}
+  SC:      {share: 0.15, clumping: 0.6, p_nda: 0.21, turnout: 0.6}
+  ST:      {share: 0.10, clumping: 0.95, p_nda: 0.51, turnout: 0.6}
+  Muslim:  {share: 0.10, clumping: 0.9, p_nda: 0.21, turnout: 0.6}
+  Other:   {share: 0.10, clumping: 0.0, p_nda: 0.51, turnout: 0.6}
+
+# City centres (WGS84) for the density peaks. Coordinates are real; every city gets the same placeholder
+# weights (height_weight and spread_weight default to 1) so no city is ranked by this file.
+cities:
+  UP:
+    - {name: Lucknow,   lat: 26.8467, lng: 80.9462}
+    - {name: Kanpur,    lat: 26.4499, lng: 80.3319}
+    - {name: Ghaziabad, lat: 28.6692, lng: 77.4538}
+    - {name: Agra,      lat: 27.1767, lng: 78.0081}
+    - {name: Meerut,    lat: 28.9845, lng: 77.7064}
+    - {name: Varanasi,  lat: 25.3176, lng: 82.9739}
+    - {name: Prayagraj, lat: 25.4358, lng: 81.8463}
+    - {name: Gorakhpur, lat: 26.7606, lng: 83.3732}
+    - {name: Bareilly,  lat: 28.3670, lng: 79.4304}
+    - {name: Aligarh,   lat: 27.8974, lng: 78.0880}
+  BR:
+    - {name: Patna,      lat: 25.5941, lng: 85.1376}
+    - {name: Gaya,       lat: 24.7955, lng: 85.0002}
+    - {name: Bhagalpur,  lat: 25.2425, lng: 86.9842}
+    - {name: Muzaffarpur, lat: 26.1209, lng: 85.3647}
+    - {name: Darbhanga,  lat: 26.1542, lng: 85.8918}
+    - {name: Purnia,     lat: 25.7771, lng: 87.4753}
