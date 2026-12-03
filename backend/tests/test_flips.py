@@ -126,7 +126,7 @@ def test_a_flip_s_own_score_change_equals_the_change_in_the_optimiser_s_objectiv
     assert min(trace) < 0 < max(trace)  # both uphill and downhill flips were checked
     assert_state_matches_fresh(opt)
     if opt.fair:
-        assert np.allclose(opt.waste, metrics.wasted_gap(opt.state.nda, opt.state.india))
+        assert np.allclose(opt.waste, metrics.soft_wasted_gap(opt.state.nda, opt.state.india, opt.k_now))
         assert np.allclose(opt.share, metrics.district_shares(opt.state.nda, opt.state.india))
 
 
@@ -155,7 +155,7 @@ def test_the_flips_reach_a_better_score_than_the_start_at_low_temperature():
 def test_hybrid_steps_stay_contiguous_inside_the_tolerance_and_match_a_fresh_recomputation(objective):
     inst = holed_instance()
     opt = Annealer()
-    opt.init(inst, params(objective=objective, steps=120, tolerance=0.2, flips_per_step=30, temp_start=2.0, temp_end=0.1, k_end=0.002, k=0.02))
+    opt.init(inst, params(objective=objective, steps=120, tolerance=0.2, flips_per_step=30, temp_start=2.0, temp_end=0.1, k=0.02, k_end=0.002))
     while not opt.done:
         opt.step()
         assert components(inst, opt.state.assignment) == [1, 1, 1, 1]
@@ -227,6 +227,15 @@ def test_k_end_moves_k_down_and_the_best_plan_is_compared_at_the_same_k():
         fresh = float(metrics_seat_sum(opt, opt._best_votes)) + opt._best_extra
         assert opt._best_value == pytest.approx(fresh)
     assert ks[0] > ks[-1] and ks[-1] == pytest.approx(0.002, rel=0.05) and all(a >= b - 1e-12 for a, b in zip(ks, ks[1:]))
+
+
+def test_k_end_with_fair_rescores_the_best_plan_at_the_current_k():
+    opt = Annealer()
+    opt.init(make_instance(seed=2), params(objective="fair", steps=60, k=0.1, k_end=0.002, flips_per_step=20, temp_start=0.5, temp_end=0.02))
+    while not opt.done:
+        opt.step()
+        assert opt._best_value == pytest.approx(opt._smooth_part(opt._best_votes) + opt._best_extra)
+    assert opt.k_now == pytest.approx(0.002, rel=0.05)
 
 
 def metrics_seat_sum(opt: Annealer, votes) -> float:

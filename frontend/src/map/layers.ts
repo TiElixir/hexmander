@@ -93,7 +93,9 @@ const CASING_COLOR: [number, number, number, number] = [255, 255, 255, 235]
 const DASH_COLOR: [number, number, number, number] = [28, 32, 36, 255]
 const SC_DASH: [number, number] = [11, 6]
 const ST_DASH: [number, number] = [2.5, 6]
-const dashes = new PathStyleExtension({ dash: true })
+// 'path' keeps the pattern running along a ring; the default restarts it on every segment, and a border segment is one
+// hex edge (a few pixels), shorter than an SC dash, so the outline drew solid.
+const dashes = new PathStyleExtension({ dash: true, dashMode: 'path' })
 
 const reservedData = new WeakMap<Borders, Record<1 | 2, object | null>>()
 

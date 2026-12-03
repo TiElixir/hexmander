@@ -92,6 +92,19 @@ def wasted_gap(nda: NDArray[np.floating], india: NDArray[np.floating]) -> NDArra
     return np.where(india > nda, india - half, india) - np.where(nda > india, nda - half, nda)
 
 
+def soft_wasted_gap(nda: NDArray[np.floating], india: NDArray[np.floating], k: float) -> NDArray[np.float64]:
+    """`wasted_gap` with the winner smoothed: NDA wins with probability p = sigmoid(margin / k), and the gap is
+    (INDIA - NDA) + half * (2p - 1) with half = (NDA + INDIA) / 2, which is the expected `wasted_gap` over that win
+    probability. As k goes to 0 it is `wasted_gap` (a tie gives p = 1/2 and 0). The optimiser uses it so that the
+    efficiency gap has no jump when a district changes hands; every number reported is the hard one."""
+    nda = np.asarray(nda, dtype=np.float64)
+    india = np.asarray(india, dtype=np.float64)
+    total = nda + india
+    margin = np.divide(nda - india, total, out=np.zeros(len(total)), where=total > 0)
+    p = 0.5 * (1.0 + np.tanh(0.5 * margin / k))
+    return (india - nda) + (total / 2) * (2 * p - 1)
+
+
 def district_shares(nda: NDArray[np.floating], india: NDArray[np.floating]) -> NDArray[np.float64]:
     """NDA share of each district's votes; 0.5 where nobody voted."""
     nda = np.asarray(nda, dtype=np.float64)

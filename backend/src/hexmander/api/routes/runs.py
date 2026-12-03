@@ -41,11 +41,12 @@ class RunStart(BaseModel):
     run_id: int = Field(ge=1, le=2**63 - 1)
 
 
+FAIR_K, FAIR_K_END = 0.02, 0.001
 OPTIMISE_FIELDS = (
     "steps", "temp_start", "temp_end", "schedule", "k", "compactness_weight", "compactness", "proposal",
     "snapshot_seconds", "snapshot_steps", "keyframe_every", "ramp_fraction", "relaxed_tolerance", "repair",
     "time_limit_seconds", "fair_mean_median", "reservation_objective", "reservation_weight",
-    "flips_per_step", "k_end", "flip_temperature",
+    "flips_per_step", "k_end", "flip_temperature", "coarse", "coarse_fraction",
 )  # fmt: skip
 STEPS_MAX = 500_000
 TIME_LIMIT_MAX_S = 6 * 3600
@@ -53,8 +54,11 @@ DEFAULT_STEPS = 2000
 DEFAULT_TOLERANCE = seeding.DEFAULT_TOLERANCE
 
 
-class RunRequest(BaseModel):
-    """`objective: "initial"` draws one plan. `seats`, `tolerance` and `seed` are required for a random start; a
+class OptimiseBody(BaseModel):
+    """The settings of a run that are not its objective. `RunRequest` adds the objective; `POST /compare` takes
+    these as they are and makes one run per objective.
+
+    `objective: "initial"` draws one plan. `seats`, `tolerance` and `seed` are required for a random start; a
     baseline start takes its seat count from the plan (a different `seats` is rejected) and enforces no tolerance,
     so `tolerance` and `seed` are ignored.
 
@@ -78,7 +82,6 @@ class RunRequest(BaseModel):
     seats: int | None = Field(default=None, ge=seeding.MIN_SEATS, le=65535)
     tolerance: Tolerance | None = None
     seed: int | None = Field(default=None, ge=0, le=scenario.SEED_MAX)
-    objective: Literal["initial", "favour_nda", "favour_india", "fair"]
     initial_plan: Annotated[RandomStart | BaselineStart | RunStart, Field(discriminator="kind")] = RandomStart(
         kind="random"
     )
@@ -93,6 +96,8 @@ class RunRequest(BaseModel):
     flips_per_step: int | None = Field(default=None, ge=0, le=1_000_000)
     k_end: float | None = Field(default=None, gt=0, le=10)
     flip_temperature: float | None = Field(default=None, gt=0, le=100)
+    coarse: bool | None = None
+    coarse_fraction: float | None = Field(default=None, ge=0.05, le=0.95)
     snapshot_seconds: float | None = Field(default=None, ge=0.05, le=60)
     snapshot_steps: int | None = Field(default=None, ge=1, le=1_000_000)
     keyframe_every: int | None = Field(default=None, ge=1, le=100_000)
@@ -106,6 +111,10 @@ class RunRequest(BaseModel):
     reserve_st: float = Field(default=0.0, ge=0, le=1)
     reservation_objective: bool | None = None
     reservation_weight: float | None = Field(default=None, ge=0, le=100)
+
+
+class RunRequest(OptimiseBody):
+    objective: Literal["initial", "favour_nda", "favour_india", "fair"]
 
 
 def _invalid(loc: list[str | int], msg: str, kind: str, ctx: dict[str, Any] | None = None) -> HTTPException:
@@ -291,8 +300,13 @@ def _create_optimization(conn: psycopg.Connection, body: RunRequest, row: voters
             raise _invalid(["new_seats"], cap.reason(seats), "infeasible", {**cap.as_dict(), "base_seats": base_seats})
 
     given = {name: getattr(body, name) for name in OPTIMISE_FIELDS if getattr(body, name) is not None}
-    schedule = {k: given[k] for k in ("steps", "temp_start", "temp_end", "schedule", "k", "compactness_weight", "compactness", "proposal", "ramp_fraction", "relaxed_tolerance", "repair", "fair_mean_median", "reservation_objective", "reservation_weight", "flips_per_step", "k_end", "flip_temperature") if k in given}
+    schedule = {k: given[k] for k in ("steps", "temp_start", "temp_end", "schedule", "k", "compactness_weight", "compactness", "proposal", "ramp_fraction", "relaxed_tolerance", "repair", "fair_mean_median", "reservation_objective", "reservation_weight", "flips_per_step", "k_end", "flip_temperature", "coarse", "coarse_fraction") if k in given}
     schedule.update(reserve_sc=body.reserve_sc, reserve_st=body.reserve_st)
+    if body.objective == "fair":
+        # The efficiency gap of a fair run is smoothed with k, and it is measured to need a wide start and a narrow end
+        # (fair EG 0.0008 to 0.002 at the end against 0.002 to 0.012 with a constant 0.005 on the benchmark plans).
+        schedule.setdefault("k", FAIR_K)
+        schedule.setdefault("k_end", FAIR_K_END)
     try:
         anneal = AnnealParams(**{**schedule, "objective": body.objective, "tolerance": tolerance, "seed": seed})
     except ValueError as exc:
@@ -403,3 +417,24 @@ def frame_assignment(run_id: RunId, seq: Annotated[int, Path(ge=0, le=2**31 - 1)
         media_type="application/octet-stream",
         headers={"X-Result-Kind": kind, "Cache-Control": "public, max-age=31536000, immutable"},
     )
+
+
+@router.get("/{run_id}/frames/{seq}/live")
+def frame_live(run_id: RunId, seq: Annotated[int, Path(ge=0, le=2**31 - 1)], conn: psycopg.Connection = Depends(get_conn)) -> Response:
+    """One stored frame as a wire frame of `WS /runs/{id}/live` (JSON header and uint16 assignment, see
+    worker/pubsub.py), so a replay decodes it with the code that decodes the live stream. The header carries the
+    frame's own seats, metrics and per-district votes, winners and margins."""
+    run = _get(conn, run_id)
+    frame = store.load_frame(conn, run_id, seq)
+    if frame is None:
+        raise HTTPException(status_code=404, detail=f"run {run_id} has no frame {seq}")
+    kind, metrics, blob = frame
+    data = pubsub.stored_frame(
+        run_id,
+        run.status if kind == "final" else "running",
+        metrics,
+        blob,
+        kind=pubsub.KIND_FINAL if kind == "final" else pubsub.KIND_SNAPSHOT,
+        extra={"frame": seq, "frame_kind": kind},
+    )
+    return Response(data, media_type="application/octet-stream", headers={"X-Result-Kind": kind, "Cache-Control": "public, max-age=31536000, immutable"})

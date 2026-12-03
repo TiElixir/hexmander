@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react'
+import { useCallback, useMemo, useRef, useState } from 'react'
 import { unionBounds } from './lib/bounds'
 import { sameParams, type ScenarioParams } from './lib/params'
 import Legend from './map/Legend'
@@ -12,13 +12,15 @@ import OptimizePanel, { DEFAULT_OPT, isActive } from './panels/OptimizePanel'
 import LayerPanel from './panels/LayerPanel'
 import Panel from './panels/Panel'
 import PlanMetrics from './panels/PlanMetrics'
+import ReplayPanel from './panels/ReplayPanel'
+import ViewSwitch from './compare/ViewSwitch'
 import PlanPanel, { type RealEntry, type StartKind } from './panels/PlanPanel'
 import ReservationPanel from './panels/ReservationPanel'
 import ResultSummary from './panels/ResultSummary'
 import ScenarioPanel from './panels/ScenarioPanel'
 import { useDefaults } from './state/useDefaults'
 import { useHexes } from './state/useHexes'
-import type { BaselinePlan, Objective, StateInfo } from './api/client'
+import { createCompare, isAbort, type BaselinePlan, type Objective, type OptStart, type StateInfo } from './api/client'
 import { useBorders } from './state/useBorders'
 import { useLayerView, type LayerMode } from './state/useLayerView'
 import { usePlans } from './state/usePlans'
@@ -33,7 +35,7 @@ const DEFAULT_SEED = 42
 const DEFAULT_TOLERANCE = 0.1
 const DEFAULT_SEATS: Record<string, number> = { UP: 80, BR: 40 }
 
-export default function App() {
+export default function App({ onOpenCompare }: { onOpenCompare: (id: number) => void }) {
   const [states, retryStates] = useStates()
   const [selection, setSelection] = useState('both')
   const [basemap, setBasemap] = useState<Basemap>('openfreemap')
@@ -50,6 +52,9 @@ export default function App() {
   const [optParams, setOptParams] = useState<OptParams>(DEFAULT_OPT)
   const [newSeats, setNewSeats] = useState<Record<string, number>>({})
   const [showReserved, setShowReserved] = useState(true)
+  const [replayPlans, setReplayPlans] = useState<Record<string, Plan | undefined>>({})
+  const [comparing, setComparing] = useState(false)
+  const [compareError, setCompareError] = useState<string | null>(null)
 
   const mainRef = useRef<HTMLElement>(null)
   const all = states.status === 'ready' ? states.states : NO_STATES
@@ -94,8 +99,15 @@ export default function App() {
       const initial = initialPlans[code]
       if (plan && (!initial || initial.runId < plan.runId)) out[code] = plan
     }
+    // A replay frame replaces the run's own result for as long as the slider is not at the end.
+    for (const [code, plan] of Object.entries(replayPlans)) if (plan) out[code] = plan
     return out
-  }, [initialPlans, optPlans])
+  }, [initialPlans, optPlans, replayPlans])
+  const onReplayPlan = useCallback(
+    (state: string, plan: Plan | null) =>
+      setReplayPlans((prev) => (prev[state] === (plan ?? undefined) ? prev : { ...prev, [state]: plan ?? undefined })),
+    [],
+  )
   const caps = useSeatCaps(shownCodes, scenarios, tolerance)
   const [realPlans, retryPlans] = usePlans(shownCodes)
   const borders = useBorders(ready, plans)
@@ -162,6 +174,52 @@ export default function App() {
   const hoverEntry = hover ? scenarios[hover.state] : undefined
   const groupNames = defaults.status === 'ready' ? defaults.defaults.groupNames : []
 
+  // A compare takes the start and settings the Optimise panel would run with, for one state.
+  const compareProblem =
+    shown.length !== 1
+      ? 'Pick one state under Show: a compare runs one state at a time.'
+      : (() => {
+          const chosen = sourceFor(shown[0]!.code)
+          if (!scenarios[shown[0]!.code]?.data?.meta || settling) return 'The scenario is still being generated.'
+          return chosen.source ? null : chosen.problem
+        })()
+  const startCompare = async () => {
+    const state = shown[0]
+    const meta = state && scenarios[state.code]?.data?.meta
+    if (!state || !meta || compareProblem !== null) return
+    const { source } = sourceFor(state.code)
+    if (!source) return
+    const start: OptStart =
+      source.kind === 'run'
+        ? { kind: 'run', run_id: source.info.runId }
+        : source.kind === 'baseline'
+          ? { kind: 'baseline', plan_id: source.plan.id }
+          : { kind: 'random', seats: source.seats }
+    const drawn = source.kind === 'run' ? source.info.tolerance : null
+    setComparing(true)
+    setCompareError(null)
+    try {
+      const made = await createCompare(
+        {
+          scenarioId: meta.id,
+          start,
+          params: {
+            ...optParams,
+            seed: source.kind === 'random' ? source.seed : optParams.seed,
+            tolerance: drawn ?? tolerance,
+            newSeats: newSeats[state.code] ?? 0,
+          },
+        },
+        new AbortController().signal,
+      )
+      onOpenCompare(made.id)
+    } catch (error) {
+      if (!isAbort(error)) setCompareError((error as Error).message)
+    } finally {
+      setComparing(false)
+    }
+  }
+
   return (
     <div className="flex h-full flex-col lg:flex-row">
       <Panel
@@ -177,6 +235,7 @@ export default function App() {
         entries={entries}
         onRetryHexes={retryHexes}
         basemap={basemap}
+        nav={<ViewSwitch current="map" />}
       >
         <LayerPanel
           mode={mode}
@@ -271,7 +330,12 @@ export default function App() {
             }
           }}
           onCancel={() => shown.forEach((state) => isActive(optEntries[state.code]) && void cancelOpt(state.code))}
+          onCompare={() => void startCompare()}
+          compareProblem={compareProblem}
+          comparing={comparing}
+          compareError={compareError}
         />
+        <ReplayPanel shown={shown} entries={optEntries} onPlan={onReplayPlan} />
         <PlanMetrics shown={shown} plans={plans} baselines={baselines} />
       </Panel>
       <main

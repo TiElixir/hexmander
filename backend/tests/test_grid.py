@@ -99,3 +99,14 @@ def test_same_input_gives_same_order():
 
     poly = box(80.0, 26.0, 80.5, 26.5)
     assert grid.cells_for_geometry(poly, RES) == grid.cells_for_geometry(poly, RES)
+
+
+def test_interior_hexes_have_six_neighbours_and_the_edge_of_a_patch_has_fewer():
+    centre = h3.latlng_to_cell(26.0, 82.0, 7)
+    patch = set(h3.grid_disk(centre, 4))
+    adj = grid.adjacency(patch)
+    assert len(adj[centre]) == 6
+    interior = set(h3.grid_disk(centre, 3))
+    assert all(len(adj[c]) == 6 for c in interior)
+    assert all(len(adj[c]) < 6 for c in h3.grid_ring(centre, 4))
+    assert all(a in adj[b] for a, ns in adj.items() for b in ns)  # symmetric

@@ -34,7 +34,7 @@ from hexmander.worker import pubsub
 
 log = logging.getLogger("hexmander.runs")
 
-PLAN_TIMEOUT_S = 900.0  # the whole initial plan, all attempts; UP at 403 seats took 7.5 min on this machine
+PLAN_TIMEOUT_S = 900.0  # the whole initial plan, all attempts (UP at 403 seats takes 2 to 3 s by bisection, 7.5 min by recursive_tree_part)
 KILL_GRACE_S = 30.0  # extra wait for the child to honour its own alarm before it is killed
 OPT_TIMEOUT_S = 1800.0  # default limit of one optimisation run; a run may ask for another (up to OPT_TIMEOUT_MAX_S)
 OPT_TIMEOUT_MAX_S = 6 * 3600.0
@@ -162,7 +162,7 @@ def compute_plan(
         plan = seed.initial_plan(graph, seats, tolerance, plan_seed, deadline=started + time_limit_s)
     out = measure(state, res, scenario_id, plan.assignment, seats, reservation)
     out["plan"] = {
-        "method": "recursive_tree_part",
+        "method": plan.method,
         "tolerance_enforced": True,
         "attempts": plan.attempts,
         "seconds": round(plan.seconds, 3),

@@ -58,6 +58,7 @@ export interface OptEntry {
   noPlan?: boolean
   stoppedByTime?: boolean
   repair?: RunInfo['repair']
+  coarse?: RunInfo['coarse']
   failing?: number
   /** After the end: false when the plan is outside the tolerance, with the districts that fail in `note`. */
   feasible?: boolean | null
@@ -90,7 +91,7 @@ function remembered(scenarioId: number): number | null {
 
 let frameCounter = 0
 
-function planFromFrame(runId: number, base: Base, frame: LiveFrame): Plan | null {
+export function planFromFrame(runId: number, base: Base, frame: LiveFrame): Plan | null {
   const h = frame.header
   if (!h.per_district || frame.assignment.length === 0) return null
   return {
@@ -243,6 +244,7 @@ export function useOptimizer(scenarioIds: Record<string, number | undefined>) {
           noPlan: false,
           stoppedByTime: info?.stopped_by_time ?? false,
           repair: info?.repair,
+          coarse: info?.coarse,
           failing: info?.failing.length,
           initialSeats: info?.initial_seats,
           plan: {

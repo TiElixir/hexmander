@@ -27,7 +27,8 @@ export const DEFAULT_OPT: OptParams = {
   k: 0.005,
   compactnessWeight: 0.05,
   compactness: 'cut_edges',
-  proposal: 'pair_recom',
+  proposal: 'hybrid',
+  coarse: false,
   tolerance: 0.1,
   newSeats: 0,
   timeLimitSeconds: 1800,
@@ -64,9 +65,15 @@ interface Props {
   states: OptStateControls[]
   onRun: () => void
   onCancel: () => void
+  /** Start a compare of the three objectives from the start this panel would use. */
+  onCompare: () => void
+  /** Why a compare cannot be started now; null when it can. */
+  compareProblem: string | null
+  comparing: boolean
+  compareError: string | null
 }
 
-export default function OptimizePanel({ objective, onObjective, params, onParams, states, onRun, onCancel }: Props) {
+export default function OptimizePanel({ objective, onObjective, params, onParams, states, onRun, onCancel, onCompare, compareProblem, comparing, compareError }: Props) {
   const groupId = useId()
   const set = <K extends keyof OptParams>(key: K, value: OptParams[K]) => onParams({ ...params, [key]: value })
   const anyActive = states.some((s) => isActive(s.entry))
@@ -214,11 +221,31 @@ export default function OptimizePanel({ objective, onObjective, params, onParams
             label="Move"
             value={params.proposal}
             options={[
-              ['pair_recom', 'Re-split two neighbouring districts'],
+              ['hybrid', 'Re-split districts, then move single hexes'],
+              ['pair_recom', 'Re-split two neighbouring districts only'],
               ['recom', 'gerrychain ReCom'],
             ]}
             onChange={(v) => set('proposal', v)}
           />
+          <p className="-mt-2 text-xs text-ink-muted">
+            The first option also moves single hexes across district borders after each re-split, which is what lets the
+            search use the whole population tolerance. It is switched off while reservation is a secondary objective.
+          </p>
+          <Choice
+            label="Resolution"
+            value={params.coarse ? 'coarse' : 'fine'}
+            options={[
+              ['fine', 'Full resolution throughout'],
+              ['coarse', 'Coarse first, then full resolution'],
+            ]}
+            onChange={(v) => set('coarse', v === 'coarse')}
+          />
+          <p className="-mt-2 text-xs text-ink-muted">
+            The second option spends the first half of the steps on hexes seven times as big (one resolution coarser),
+            which makes each step several times cheaper, then projects the plan onto the full grid and spends the rest
+            moving single hexes. It helps with large districts (Lok Sabha size). With fewer than 30 coarse hexes per
+            district (assembly seats) it would cost seats, so the run stays at full resolution and says so.
+          </p>
         </div>
       </details>
 
@@ -243,6 +270,23 @@ export default function OptimizePanel({ objective, onObjective, params, onParams
       {missing.length > 0 && (
         <p className="mt-1 text-xs text-ink-muted">
           {missing.map((s) => `${s.state.name}: ${s.startProblem}`).join(' ')}
+        </p>
+      )}
+      <button
+        type="button"
+        onClick={onCompare}
+        disabled={compareProblem !== null || comparing}
+        className="mt-2 min-h-11 w-full rounded-ctl border border-ink px-4 text-sm transition-colors hover:bg-ink/10 active:bg-ink/20 disabled:border-rule disabled:text-ink-muted disabled:hover:bg-transparent"
+      >
+        {comparing ? 'Starting the compare…' : 'Compare three ways'}
+      </button>
+      <p className="mt-1 text-xs text-ink-muted">
+        {compareProblem ??
+          'Runs favour NDA, fair and favour INDIA together from the same start with these settings, and opens them side by side.'}
+      </p>
+      {compareError && (
+        <p role="alert" className="mt-1 text-xs text-alert">
+          {compareError}
         </p>
       )}
 
@@ -504,6 +548,14 @@ function RunBlock({ state, entry, active }: { state: StateInfo; entry: OptEntry;
             </dl>
           )}
 
+          {repair?.start_compactness && (
+            <ShapeLine
+              start={repair.start_compactness}
+              repaired={repaired ? repair?.feasible_compactness : null}
+              now={h?.metrics?.compactness ?? entry.plan?.metrics.compactness}
+            />
+          )}
+
           {h && active && h.out_of_tolerance.length > 0 && (
             <p className="mt-1 text-xs text-ink-muted">
               {formatCount(h.out_of_tolerance.length)} {h.out_of_tolerance.length === 1 ? 'district is' : 'districts are'} still
@@ -521,10 +573,30 @@ function RunBlock({ state, entry, active }: { state: StateInfo; entry: OptEntry;
                 : `${formatCount(outside ?? 0)} ${outside === 1 ? 'district' : 'districts'} outside tolerance${tolerance !== undefined ? ` (\u00b1${(tolerance * 100).toFixed(0)}%)` : ''}`}
             </p>
           )}
+          {!active && entry.coarse?.used && (
+            <p className="mt-1 text-xs text-ink-muted">
+              Coarse first: {formatCount(entry.coarse.coarse_steps ?? 0)} steps on {formatCount(entry.coarse.coarse_cells ?? 0)} coarse
+              cells ({entry.coarse.coarse_seconds}s), then {formatCount(entry.coarse.fine_steps ?? 0)} at full resolution.
+            </p>
+          )}
           {!active && entry.note && <p className="mt-1 text-xs text-ink-muted">{entry.note}</p>}
           {entry.error && <p className="mt-1 text-xs text-alert">{entry.error}</p>}
         </>
       )}
     </>
+  )
+}
+
+type Shape = { cut_edges: number; mean_polsby_popper: number }
+
+/** Shapes at the start, when first inside the tolerance and now, so a gain in seats is not paid for silently in ragged districts. */
+function ShapeLine({ start, repaired, now }: { start: Shape; repaired?: Shape | null; now?: Shape | null }) {
+  const text = (s: Shape) => `${formatCount(s.cut_edges)} cut edges, roundness ${s.mean_polsby_popper.toFixed(3)}`
+  return (
+    <p className="mt-1 text-xs text-ink-muted">
+      Shapes (cut edges fewer is tighter; roundness is mean Polsby-Popper, higher is rounder): start {text(start)}
+      {repaired ? `; within tolerance ${text(repaired)}` : ''}
+      {now ? `; now ${text(now)}` : ''}.
+    </p>
   )
 }

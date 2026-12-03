@@ -29,6 +29,19 @@ def test_wasted_gap_per_district_by_hand():
     assert metrics.efficiency_gap(np.array([60.0, 30.0]), np.array([40.0, 70.0])) == pytest.approx(0.10)  # (30 - 10) / 200
 
 
+def test_soft_wasted_gap_is_the_hard_one_in_the_limit_and_the_expected_one_in_between():
+    nda, india = np.array([60.0, 30.0, 50.0, 0.0]), np.array([40.0, 70.0, 50.0, 0.0])
+    assert metrics.soft_wasted_gap(nda, india, 1e-6) == pytest.approx(metrics.wasted_gap(nda, india), abs=1e-6)
+    # a district exactly at one half: NDA wins with probability 1/2, so the gap is the mean of the two outcomes
+    assert metrics.soft_wasted_gap(np.array([50.0]), np.array([50.0]), 0.05)[0] == pytest.approx(0.0)
+    # 51 to 49 with k = 0.02: margin 0.02, p = sigmoid(1); expected gap = (49 - 51) + 50 * (2p - 1)
+    p = 1 / (1 + np.exp(-1.0))
+    assert metrics.soft_wasted_gap(np.array([51.0]), np.array([49.0]), 0.02)[0] == pytest.approx(-2 + 50 * (2 * p - 1))
+    # it has no jump where the winner changes
+    left, right = (metrics.soft_wasted_gap(np.array([a]), np.array([100.0 - a]), 0.02)[0] for a in (49.9, 50.1))
+    assert abs(left - right) < 10.0 and abs(metrics.wasted_gap(np.array([49.9]), np.array([50.1]))[0] - metrics.wasted_gap(np.array([50.1]), np.array([49.9]))[0]) > 90
+
+
 # --- mean-median difference and the seats-votes curve -------------------------------------------------------------------
 
 
@@ -182,7 +195,7 @@ def test_incremental_fair_bookkeeping_matches_a_full_recomputation():
     while not opt.done:
         opt.step()
         st = opt.state
-        assert opt.waste == pytest.approx(metrics.wasted_gap(st.nda, st.india))
+        assert opt.waste == pytest.approx(metrics.soft_wasted_gap(st.nda, st.india, opt.k_now))
         assert opt.share == pytest.approx(metrics.district_shares(st.nda, st.india))
         assert opt.fair_now == pytest.approx(opt._fair_loss(float(opt.waste.sum()), opt.share))
     st = opt.state

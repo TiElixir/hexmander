@@ -141,7 +141,7 @@ def test_a_real_plan_gets_the_simulated_reservation_too(client, conn):
 
 
 def test_fair_lowers_the_absolute_efficiency_gap_on_a_real_grid_and_stores_full_frames(client, conn, scenario, start):
-    run = optimise(client, scenario, start, steps=400)
+    run = optimise(client, scenario, start, steps=400, compactness_weight=0.0)  # the EG alone: with the compactness term a short run may trade a little EG for shape
     assert run["objective"] == "fair" and run["feasible"] is True
     info, m = run["metrics"]["run"], run["metrics"]
     assert info["objective"] == "fair"
@@ -156,14 +156,18 @@ def test_fair_lowers_the_absolute_efficiency_gap_on_a_real_grid_and_stores_full_
             assert key in stored[1], (frame["seq"], key)
         assert stored[1]["seats_votes"]["nda_seats"][15] == stored[1]["seats"]["NDA"]
         assert stored[1]["reserved"]["counts"] == {"SC": 2, "ST": 1}  # recomputed for every frame
-    values = [f["objective_value"] for f in frames]
-    assert values[-1] >= max(values) - 1e-9
+    # Fair runs start at k = 0.02 and end at 0.001, and each frame's value is measured at its own k, so the values of
+    # different frames are not comparable (a run at constant k keeps the last value the best: see test_optimize).
+    assert run["params"]["anneal"]["k"] == 0.02 and run["params"]["anneal"]["k_end"] == 0.001
 
 
 def test_fair_with_the_mean_median_flag_and_a_validated_request(client, scenario, start):
-    run = optimise(client, scenario, start, steps=300, fair_mean_median=True)
+    run = optimise(client, scenario, start, steps=300, fair_mean_median=True, compactness_weight=0.0)  # the fair loss alone, as above
     assert run["params"]["anneal"]["fair_mean_median"] is True
-    assert abs(run["metrics"]["efficiency_gap"]) < abs(start["metrics"]["efficiency_gap"])
+    # with the flag the run lowers |EG| + |mean-median| together, so either one alone may rise a little
+    def loss(m):
+        return abs(m["efficiency_gap"]) + abs(m["mean_median"])
+    assert loss(run["metrics"]) < loss(start["metrics"]), (start["metrics"]["efficiency_gap"], start["metrics"]["mean_median"], run["metrics"]["efficiency_gap"], run["metrics"]["mean_median"])
     base = {"scenario_id": scenario["id"], "initial_plan": {"kind": "run", "run_id": start["id"]}, "steps": 10}
     assert client.post("/runs", json={**base, "objective": "favour_nda", "fair_mean_median": True}).status_code == 422
     assert client.post("/runs", json={**base, "objective": "fair", "reserve_sc": 0.7, "reserve_st": 0.4}).status_code == 422
@@ -205,3 +209,14 @@ def test_the_live_header_carries_the_metrics_and_a_late_joiner_gets_the_same_blo
     with client.websocket_connect(f"/runs/{run['id']}/live") as late:
         stored, _ = pubsub.decode_frame(late.receive_bytes())
     assert stored["metrics"] == m
+
+
+def test_the_hybrid_search_is_the_default_and_pair_recom_alone_stays_selectable(client, scenario, start):
+    hybrid = optimise(client, scenario, start, objective="favour_nda", steps=60, flips_per_step=40)
+    assert hybrid["params"]["anneal"]["proposal"] == "hybrid" and hybrid["params"]["anneal"]["flips_per_step"] == 40
+    assert hybrid["feasible"] is True
+    alone = optimise(client, scenario, start, objective="favour_nda", steps=60, proposal="pair_recom")
+    assert alone["params"]["anneal"]["proposal"] == "pair_recom"
+    for bad in ({"flips_per_step": -1}, {"k_end": 0}, {"flip_temperature": 0}, {"proposal": "nonsense"}):
+        body = {"scenario_id": scenario["id"], "objective": "favour_nda", "initial_plan": {"kind": "run", "run_id": start["id"]}, **bad}
+        assert client.post("/runs", json=body).status_code == 422, bad

@@ -38,6 +38,7 @@ from hexmander.optimize.flips import Flipper
 from hexmander.optimize.proposals import HYBRID, PROPOSALS, Context, make_proposal
 from hexmander.optimize.repair import Repair
 
+FLIP_FACTOR = 0.2  # flip temperature as a multiple of the step's
 FLIP_DIVISOR = 25  # automatic flips per step: one try per this many hexes
 REPAIR_PATIENCE = 5  # sweeps (of one step per district) without a lower total excess before repair gives up
 SLACK = 1e-9  # a district this close to the tolerance edge counts as inside it (float rounding)
@@ -58,7 +59,7 @@ class AnnealParams:
     proposal: str = HYBRID
     flips_per_step: int = 0  # hybrid only: flip tries after each recom move; 0 = automatic (hexes / FLIP_DIVISOR)
     k_end: float | None = None  # the seat sigmoid's k falls geometrically from k to k_end over the steps; None = constant
-    flip_temperature: float = 0.2  # the flips' temperature as a multiple of the step's temperature
+    flip_temperature: float | None = None  # the flips' temperature as a multiple of the step's (None = 0.2)
     max_attempts: int = 12
     ramp_fraction: float = 0.5
     pop_weight_start: float = 1.0
@@ -71,6 +72,8 @@ class AnnealParams:
     reserve_st: float = 0.0
     reservation_objective: bool = False  # treat reservation as a secondary objective (objectives.py)
     reservation_weight: float = 1.0
+    coarse: bool = False  # search first on the grid one resolution coarser, then refine at this one (worker/optimize.py)
+    coarse_fraction: float = 0.5  # share of the steps spent on the coarse grid when `coarse` is on
 
     def __post_init__(self) -> None:
         problems = []
@@ -94,7 +97,7 @@ class AnnealParams:
             problems.append("k_end must be positive")
         if self.flips_per_step < 0:
             problems.append("flips_per_step must not be negative")
-        if not self.flip_temperature > 0:
+        if self.flip_temperature is not None and not self.flip_temperature > 0:
             problems.append("flip_temperature must be positive")
         if self.compactness_weight < 0:
             problems.append("compactness_weight must not be negative")
@@ -112,6 +115,8 @@ class AnnealParams:
             problems.append("reserve_sc and reserve_st must be fractions between 0 and 1 that add up to at most 1")
         if not self.reservation_weight >= 0:
             problems.append("reservation_weight must not be negative")
+        if not 0.05 <= self.coarse_fraction <= 0.95:
+            problems.append("coarse_fraction must be between 0.05 and 0.95")
         if self.fair_mean_median and self.objective != obj.FAIR:
             problems.append("fair_mean_median only applies to the fair objective")
         if problems:
@@ -132,9 +137,17 @@ def nullable(a: NDArray[np.floating]) -> list[float | None]:
 
 
 class Annealer(Optimizer):
-    def init(self, graph: Instance, params: AnnealParams) -> None:
+    def init(
+        self, graph: Instance, params: AnnealParams, *, compactness_start: tuple[float, float] | None = None
+    ) -> None:
+        """`compactness_start` is (cut edges, mean Polsby-Popper) of the plan the compactness penalty is measured
+        against, when that is not `graph.initial` (the second stage of a coarse-to-fine run measures it on the plan the
+        run started from, as a plain run does)."""
         self.inst = graph
         self.p = params
+        self.step_offset = 0  # steps taken before this optimiser's own (coarse-to-fine), added in metrics()
+        self.total_steps = 0  # the run's steps over all stages when that is not p.steps
+        self.report: dict[str, Any] = {}  # values metrics() reports in place of its own (a view of another stage)
         self.state = PlanState(graph, graph.initial)
         self.rng = random.Random(f"hexmander/anneal/{params.seed}")
         self.gen = np.random.default_rng(np.random.SeedSequence([params.seed, 0x414E]))
@@ -147,6 +160,7 @@ class Annealer(Optimizer):
         self.flipper = Flipper(self) if self.flips else None
         self.k_now = params.k
         self.fair = params.objective == obj.FAIR
+        self.flip_factor = params.flip_temperature or FLIP_FACTOR
         self.sign = obj.OBJECTIVES.get(params.objective, 1.0)  # fair: the smooth NDA seats are reported, not optimised
         self.ideal = float(graph.population.sum()) / graph.seats
         self.total_votes = float(graph.nda.sum() + graph.india.sum())
@@ -157,13 +171,13 @@ class Annealer(Optimizer):
         self.initial_assignment = graph.initial.copy()
         self.reference = (graph.initial if graph.reference is None else graph.reference).copy()
         self.reference_count = np.bincount(self.reference)
-        self.start_compactness = (self.state.cut_edges, float(self.pp.mean()))
+        self.start_compactness = compactness_start or (self.state.cut_edges, float(self.pp.mean()))
         self.feasible_compactness: tuple[int, float] | None = None
         self.compactness = obj.Compactness(
             params.compactness,
             params.compactness_weight,
             graph.seats,
-            obj.Compactness.reference_for(params.compactness, self.state.cut_edges, float(self.pp.mean())),
+            obj.Compactness.reference_for(params.compactness, *self.start_compactness),
         )
         self.initial_seats = self._seats(
             np.bincount(self.reference, weights=graph.nda), np.bincount(self.reference, weights=graph.india)
@@ -172,6 +186,7 @@ class Annealer(Optimizer):
         self.locked = self.started_feasible
         self.repair = None if self.started_feasible or not params.repair else Repair(self.ideal, params.tolerance, params.seed, self.reference)
         self.ramp_steps = 0 if self.started_feasible or self.repair is not None else round(params.ramp_fraction * params.steps)
+        self.gave_up_repair = False
         self._repair_best = float("inf")
         self._repair_last = 0
         self.feasible_step: int | None = 0 if self.started_feasible else None
@@ -200,7 +215,15 @@ class Annealer(Optimizer):
         self._best_value = self.objective_value()
         self._best_fairness = self.fairness()
         self._best_votes = (self.state.nda.copy(), self.state.india.copy())
-        self._best_extra = self._best_value - float(self.seat_val.sum())  # everything but the smooth seats
+        self._best_extra = self._best_value - self._smooth_part()  # everything but the part that depends on k
+        self._update_best()
+
+    def load_plan(self, assignment: NDArray[np.integer]) -> None:
+        """Show another plan of the same grid (the projection of a coarse stage's plan): the state and everything
+        derived from it are recomputed and the best seen is updated. The optimiser is not stepped afterwards."""
+        self.state.assign[: self.inst.n] = assignment
+        self.state.recompute()
+        self._derive()
         self._update_best()
 
     @property
@@ -225,7 +248,7 @@ class Annealer(Optimizer):
         self.perimeter = obj.perimeter_sides(st.count, st.degree_sum, st.rowsum)
         self.pp = obj.polsby_popper(st.count, self.perimeter)
         if self.fair:
-            self.waste = plan_metrics.wasted_gap(st.nda, st.india)
+            self.waste = plan_metrics.soft_wasted_gap(st.nda, st.india, self.k_now)
             self.share = plan_metrics.district_shares(st.nda, st.india)
             self.fair_now = self._fair_loss(float(self.waste.sum()), self.share)
         if self.reserving:
@@ -276,7 +299,17 @@ class Annealer(Optimizer):
             self._best_step = self.step_index
             self._best_fairness = self.fairness()
             self._best_votes = (self.state.nda.copy(), self.state.india.copy())
-            self._best_extra = value - float(self.seat_val.sum())
+            self._best_extra = value - self._smooth_part()
+
+    def _smooth_part(self, votes: tuple[NDArray[np.float64], NDArray[np.float64]] | None = None) -> float:
+        """The part of the objective value that depends on k, for the current plan or for `votes` (a best plan's
+        per-district NDA and INDIA votes), at the current k: the smooth seats, or minus the fair loss (its efficiency
+        gap is smoothed with k)."""
+        nda, india = (self.state.nda, self.state.india) if votes is None else votes
+        if self.fair:
+            waste = plan_metrics.soft_wasted_gap(nda, india, self.k_now)
+            return -self._fair_loss(float(waste.sum()), plan_metrics.district_shares(nda, india))
+        return float(obj.seat_values(nda, india, self.k_now, self.sign).sum())
 
     def _set_k(self) -> None:
         """Move the seat sigmoid's k to its value for this step (when `k_end` is set). The smooth seats of the current
@@ -290,10 +323,12 @@ class Annealer(Optimizer):
             return
         self.k_now = k
         self.seat_val = obj.seat_values(self.state.nda, self.state.india, k, self.sign)
-        if not self.fair:
-            smooth = float(obj.seat_values(*self._best_votes, k, self.sign).sum())
-            self._best_value = smooth + self._best_extra
-            self._best_key = (1, self._best_value) if self._best_feasible else self._best_key
+        if self.fair:
+            self.waste = plan_metrics.soft_wasted_gap(self.state.nda, self.state.india, k)
+            self.fair_now = self._fair_loss(float(self.waste.sum()), self.share)
+        self._best_value = self._smooth_part(self._best_votes) + self._best_extra
+        if self._best_feasible:
+            self._best_key = (1, self._best_value)
 
     # -- schedule -----------------------------------------------------------------------------------------------
 
@@ -332,7 +367,11 @@ class Annealer(Optimizer):
     def seat_scale(self) -> float:
         """How much the seat score and the compactness penalty count. A start that is outside the tolerance first has
         to be repaired, which takes many small moves, so they count for nothing at first and fully once the ramp is
-        over; a feasible start always has full weight."""
+        over; a feasible start always has full weight. After the repair has given up, the ramp is only there to finish
+        the repair, so the seat score and the compactness penalty count for nothing until the plan is feasible: the
+        plan at that moment is then the same whichever objective the run has."""
+        if self.gave_up_repair and not self.locked:
+            return 0.0
         return 1.0 if self.strict else self._ramp_fraction()
 
     @property
@@ -378,7 +417,7 @@ class Annealer(Optimizer):
                 self.counts["repair_moves" if forced else "proposed"] += 1
                 accepted = self._consider(move, forced)
             if self.flipper is not None and self.locked:
-                if self.flipper.batch(self.flips, self.temperature * self.p.flip_temperature):
+                if self.flipper.batch(self.flips, self.temperature * self.flip_factor):
                     accepted = True
             self.step_index += 1
             if accepted:
@@ -394,6 +433,7 @@ class Annealer(Optimizer):
     def _give_up_repair(self) -> None:
         """Leave the rest to the ramp, which starts now."""
         self.repair = None
+        self.gave_up_repair = True
         self.ramp_steps = self.step_index + round(self.p.ramp_fraction * (self.p.steps - self.step_index))
 
     def _worsens(self, new_exc: NDArray[np.float64], ids: list[int]) -> bool:
@@ -425,7 +465,7 @@ class Annealer(Optimizer):
             st.cut_edges, float(self.pp.mean())
         )
         if self.fair:
-            new_waste = plan_metrics.wasted_gap(nda, india)
+            new_waste = plan_metrics.soft_wasted_gap(nda, india, self.k_now)
             new_share_pair = plan_metrics.district_shares(nda, india)
             new_share = self.share.copy()
             new_share[ids] = new_share_pair
@@ -509,8 +549,8 @@ class Annealer(Optimizer):
         eg, mm = self.fairness()
         out_of = np.flatnonzero(self.exc > SLACK)
         return {
-            "step": self.step_index,
-            "steps": self.p.steps,
+            "step": self.step_index + self.step_offset,
+            "steps": self.total_steps or self.p.steps,
             "temperature": self.temperature,
             "pop_weight": self.pop_weight,
             "phase": "strict" if self.strict else "relaxed",
@@ -526,7 +566,7 @@ class Annealer(Optimizer):
             "seats": self._seats(),
             "initial_seats": self.initial_seats,
             "best_seats": self._best_seats,
-            "best_step": self._best_step,
+            "best_step": self._best_step + self.step_offset,
             "best_objective_value": self._best_value,
             "efficiency_gap": eg,
             "mean_median": mm,
@@ -542,7 +582,7 @@ class Annealer(Optimizer):
             "counts": {**self.counts, "skipped_pairs": getattr(self.proposal, "skipped_pairs", 0)},
             "repair": {
                 "enabled": self.p.repair and not self.started_feasible,
-                "feasible_step": self.feasible_step,
+                "feasible_step": None if self.feasible_step is None else self.feasible_step + self.step_offset,
                 "feasible_seats": self.feasible_seats,
                 "feasible_efficiency_gap": None if self.feasible_fairness is None else self.feasible_fairness[0],
                 "feasible_mean_median": None if self.feasible_fairness is None else self.feasible_fairness[1],
@@ -550,8 +590,10 @@ class Annealer(Optimizer):
                 "feasible_compactness": None if self.feasible_compactness is None else self._compactness_pair(self.feasible_compactness),
             },
             "flips_per_step": self.flips,
+            "flip_temperature": self.flip_factor if self.flips else None,
             "k": self.k_now,
             "proposal": self.p.proposal,
             "kept_area": nullable(self.kept_area()),
             "mean_kept_area": float(np.nanmean(self.kept_area())),
+            **self.report,
         }

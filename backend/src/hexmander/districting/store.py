@@ -180,3 +180,45 @@ def list_runs(conn: psycopg.Connection, scenario_id: int, limit: int = 20) -> li
         f"SELECT {_COLUMNS} {_FROM} WHERE r.scenario_id = %s ORDER BY r.id DESC LIMIT %s", (scenario_id, limit)
     ).fetchall()
     return [Run(*r) for r in rows]
+
+
+# --- compares: three runs started together from one plan -------------------------------------------------------------------
+
+COMPARE_ROLES = (("favour_nda", "nda_run_id"), ("fair", "fair_run_id"), ("favour_india", "india_run_id"))
+
+
+@dataclass(frozen=True)
+class Compare:
+    id: int
+    scenario_id: int
+    run_ids: dict[str, int]  # objective -> run id, in COMPARE_ROLES order
+    params: dict[str, Any]
+    created_at: datetime
+
+
+_COMPARE_COLUMNS = "id, scenario_id, nda_run_id, fair_run_id, india_run_id, params, created_at"
+
+
+def _compare(row: tuple[Any, ...]) -> Compare:
+    return Compare(row[0], row[1], dict(zip((o for o, _ in COMPARE_ROLES), row[2:5], strict=True)), row[5], row[6])
+
+
+def create_compare(conn: psycopg.Connection, scenario_id: int, run_ids: dict[str, int], params: dict[str, Any]) -> Compare:
+    row = conn.execute(
+        "INSERT INTO compares (scenario_id, nda_run_id, fair_run_id, india_run_id, params) "
+        f"VALUES (%s, %s, %s, %s, %s::jsonb) RETURNING {_COMPARE_COLUMNS}",
+        (scenario_id, *(run_ids[objective] for objective, _ in COMPARE_ROLES), json.dumps(params)),
+    ).fetchone()
+    assert row is not None
+    return _compare(row)
+
+
+def get_compare(conn: psycopg.Connection, compare_id: int) -> Compare | None:
+    row = conn.execute(f"SELECT {_COMPARE_COLUMNS} FROM compares WHERE id = %s", (compare_id,)).fetchone()
+    return _compare(row) if row else None
+
+
+def list_compares(conn: psycopg.Connection, scenario_id: int | None, limit: int) -> list[Compare]:
+    where, args = ("WHERE scenario_id = %s", (scenario_id, limit)) if scenario_id is not None else ("", (limit,))
+    rows = conn.execute(f"SELECT {_COMPARE_COLUMNS} FROM compares {where} ORDER BY id DESC LIMIT %s", args).fetchall()
+    return [_compare(r) for r in rows]

@@ -9,7 +9,6 @@ import asyncio
 import logging
 from contextlib import suppress
 
-import numpy as np
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from fastapi.concurrency import run_in_threadpool
 
@@ -38,41 +37,7 @@ def _lookup(app, run_id: int) -> tuple[str, dict | None, bytes | None] | None:
 
 
 def _stored_final(run_id: int, status: str, metrics: dict, blob: bytes | None) -> bytes:
-    header = {"v": 1, "kind": pubsub.KIND_FINAL, "status": status, "run_id": run_id}
-    if blob is None:
-        header["error"] = metrics.get("error")
-        return pubsub.encode_frame(header, None)
-    info = metrics["run"]
-    header.update(
-        n=len(store.unpack_assignment(blob)),
-        districts=len(metrics["districts"]["population"]),
-        base_districts=info.get("base_seats"),
-        new_seats=info.get("new_seats", 0),
-        parents=info.get("parents", []),
-        steps=info["steps"],
-        step=info.get("steps_done", info["step"]),
-        objective=info["objective"],
-        objective_value=info["objective_value"],
-        seats=metrics["seats"],
-        metrics=pubsub.stored_header_metrics(metrics),
-        best_objective_value=info["objective_value"],
-        best_efficiency_gap=metrics.get("efficiency_gap"),
-        best_mean_median=metrics.get("mean_median"),
-        initial_seats=info["initial_seats"],
-        feasible=info["feasible"],
-        note=info.get("note"),
-        stopped_by_time=info.get("stopped_by_time", False),
-        repair=info.get("repair"),
-        out_of_tolerance=[f["district"] for f in info["failing"]],
-        max_deviation=metrics["population"]["max_deviation"],
-        min_deviation=metrics["population"]["min_deviation"],
-        per_district={
-            "population": np.round(metrics["districts"]["population"]).astype(np.int64).tolist(),
-            **pubsub.votes_block(np.asarray(metrics["districts"]["nda"]), np.asarray(metrics["districts"]["india"])),
-            "kept_area": [None if v is None else round(v, 4) for v in info["kept_area"]],
-        },
-    )
-    return pubsub.encode_frame(header, store.unpack_assignment(blob))
+    return pubsub.stored_frame(run_id, status, metrics, blob)
 
 
 class LatestFrame:

@@ -7,8 +7,11 @@ stored and published before the first step. The best plan found is returned as t
 
 import logging
 import time
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 from typing import Any
 
+import h3.api.basic_int as h3
 import numpy as np
 from numpy.typing import NDArray
 
@@ -21,6 +24,8 @@ from hexmander.districting import seed as seeding
 from hexmander.districting import store
 from hexmander.geo import plans as plan_store
 from hexmander.geo import store as geo_store
+from hexmander.optimize import coarse as coarse_mod
+from hexmander.optimize import objectives as obj
 from hexmander.optimize.anneal import SLACK, Annealer, AnnealParams, nullable
 from hexmander.optimize.base import Instance
 from hexmander.optimize.expand import add_seats
@@ -81,6 +86,129 @@ def _random_start(
     graph = runs._graph(state, res, population)
     with runs._alarm(limit_s):
         return seeding.initial_plan(graph, seats, run.tolerance, run.seed, deadline=time.monotonic() + limit_s).assignment
+
+
+_coarsenings: dict[tuple[str, int], tuple[list[int], coarse_mod.Coarsening]] = {}
+# Fewer coarse nodes per district than this and the coarse stage costs seats: measured on UP at 403 seats (17 per district,
+# README, Milestone 7) the projected plan came out of the tolerance and the fine stage spent its steps repairing it,
+# ending 19 to 24 seats below the plain search; at 40 and 80 seats (67 and 87 per district) it matched or beat it.
+MIN_COARSE_PER_DISTRICT = 30
+
+
+def _coarsening(state: str, res: int, neighbours: list[list[int]]) -> tuple[list[int], coarse_mod.Coarsening]:
+    """The H3 cells of a grid (integers, in idx order) and its coarsening, kept per process."""
+    key = (state, res)
+    if key not in _coarsenings:
+        with connect() as conn:
+            cells = [h3.str_to_int(c) for c in geo_store.load_hex_ids(conn, state, res)]
+        _coarsenings[key] = (cells, coarse_mod.build(cells, neighbours, res))
+    return _coarsenings[key]
+
+
+@dataclass
+class CoarseStage:
+    co: coarse_mod.Coarsening
+    opt: Annealer  # the optimiser of the coarse stage, on the coarse grid
+    steps: int  # coarse steps in the run
+    start: dict[str, int]  # what projecting the start plan down did
+
+
+def _prepare_coarse(
+    run: store.Run,
+    neighbours: list[list[int]],
+    pop: NDArray,
+    nda: NDArray,
+    india: NDArray,
+    groups: dict[str, NDArray],
+    start_plan: NDArray[np.integer],
+    params: AnnealParams,
+    fine: Instance,
+) -> CoarseStage:
+    """The coarse stage of a run: the start plan on the coarse grid and an optimiser for it, on the first
+    `coarse_fraction` of the run's temperature schedule. Raises CoarseError when the start cannot be used."""
+    seats, total = run.seats, params.steps
+    if run.res < 1:
+        raise coarse_mod.CoarseError("there is no coarser resolution")
+    if total < 2:
+        raise coarse_mod.CoarseError("a run of one step has no stage to spare")
+    cells, co = _coarsening(run.state, run.res, neighbours)
+    if co.n < MIN_COARSE_PER_DISTRICT * seats:
+        raise coarse_mod.CoarseError(
+            f"the coarse grid has {co.n} cells for {seats} districts, fewer than {MIN_COARSE_PER_DISTRICT} per district"
+        )
+    plan, co, start = coarse_mod.down(start_plan, co, cells, neighbours, pop, seats)
+    steps = min(max(round(params.coarse_fraction * total), 1), total - 1)
+    t_end = obj.temperature(steps - 1, total, params.temp_start, params.temp_end, params.schedule)
+    k_end = None if params.k_end is None else params.k * (params.k_end / params.k) ** ((steps - 1) / max(total - 1, 1))
+    stage_params = replace(params, steps=steps, temp_end=t_end, k_end=k_end, coarse=False)
+    opt = Annealer()
+    opt.init(coarse_mod.instance(fine, co, plan), stage_params)
+    opt.total_steps = total
+    return CoarseStage(co, opt, steps, start)
+
+
+def _repair_for(view: Annealer, repair: dict[str, Any]) -> dict[str, Any]:
+    """The repair block of a coarse stage for a header about the fine grid: the compactness numbers are on another
+    grid, so the start's are the fine ones and the rest is left out."""
+    return {**repair, "start_compactness": view._compactness_pair(view.start_compactness), "feasible_compactness": None}
+
+
+def _show_coarse_stage(view: Annealer, stepper: Annealer, shown: NDArray[np.integer]) -> None:
+    """Make `view` (an optimiser on the fine grid that does not step) describe the coarse stage's plan, projected."""
+    view.step_index = stepper.step_index
+    view.load_plan(shown)
+    m = stepper.metrics()
+    view.report = {"counts": m["counts"], "phase": m["phase"], "repair": _repair_for(view, m["repair"])}
+
+
+def _finish_coarse(
+    stage: CoarseStage,
+    view: Annealer,
+    run: store.Run,
+    neighbours: list[list[int]],
+    pop: NDArray,
+    nda: NDArray,
+    india: NDArray,
+    groups: dict[str, NDArray],
+    initial: NDArray[np.integer],
+    parents: list[int],
+    params: AnnealParams,
+    seconds: float,
+) -> tuple[Annealer, dict[str, Any]]:
+    """Project the coarse stage's best plan onto the fine grid and make the optimiser of the fine stage from it."""
+    copt, co = stage.opt, stage.co
+    cm = copt.metrics()
+    plan, moved = coarse_mod.up(copt.best_assignment, co, neighbours, pop, run.seats)
+    total = params.steps
+    inst = Instance.build(
+        neighbours, pop, nda, india, plan, run.seats, reference=initial, parents=parents,
+        sc=groups.get(resv.SC), st=groups.get(resv.ST),
+    )
+    t_start = obj.temperature(stage.steps, total, params.temp_start, params.temp_end, params.schedule)
+    k_start = params.k if params.k_end is None else params.k * (params.k_end / params.k) ** (stage.steps / max(total - 1, 1))
+    fine_params = replace(params, steps=total - stage.steps, temp_start=t_start, k=k_start, coarse=False)
+    fine = Annealer()
+    fine.init(inst, fine_params, compactness_start=view.start_compactness)
+    fine.step_offset = copt.step_index
+    fine.total_steps = total
+    info = {
+        "used": True,
+        "resolution": co.res,
+        "coarse_cells": co.n,
+        "coarse_steps": stage.steps,
+        "coarse_steps_done": copt.step_index,
+        "fine_steps": total - stage.steps,
+        "coarse_seconds": round(seconds, 1),
+        "start": stage.start,
+        "projection": moved,
+        "coarse_best_seats": cm["best_seats"],
+        "coarse_best_feasible": cm["best_feasible"],
+        "seats_after_projection": fine._seats(),
+        "feasible_after_projection": fine.started_feasible,
+        "counts": cm["counts"],
+        "repair": _repair_for(fine, cm["repair"]),
+    }
+    return fine, info
 
 
 def _rounded(a: NDArray[np.floating], digits: int = 0) -> list[float] | list[int]:
@@ -283,6 +411,16 @@ def optimize_run(run_id: int, time_limit_s: float) -> dict[str, Any]:
             ),
             params,
         )
+        # coarse-to-fine: the stage on the coarser grid is prepared before the stream starts, so a start that cannot
+        # use it is known at once and the run goes on at the fine resolution
+        stage: CoarseStage | None = None
+        coarse_info: dict[str, Any] | None = None
+        if params.coarse:
+            try:
+                stage = _prepare_coarse(run, neighbours, pop, nda, india, groups, expanded, params, opt.inst)
+            except coarse_mod.CoarseError as exc:
+                coarse_info = {"used": False, "reason": str(exc)}
+                log.warning("run %s: coarse-to-fine not used: %s", run_id, exc)
         bus = pubsub.Publisher(settings.redis_url)
         try:
             seq = 0
@@ -302,42 +440,67 @@ def optimize_run(run_id: int, time_limit_s: float) -> dict[str, Any]:
             repaired_after: float | None = None
             began = last
             deadline = last + time_limit_s
-            while not opt.done:
-                if bus.cancelled(run_id):
-                    cancelled = True
-                    break
-                opt.step()
-                now = time.monotonic()
-                if repaired_after is None and opt.feasible_step is not None and not opt.started_feasible:
-                    repaired_after = now - began
-                due = (
-                    opt.step_index % snapshot_steps == 0
-                    if snapshot_steps
-                    else now - last >= snapshot_s
-                ) or opt.done
-                if now > deadline and not opt.done:
-                    stopped_by_time = True
-                if due or stopped_by_time:
-                    last = now
-                    snapshots += 1
-                    current = opt.state.assignment.copy()
-                    bus.publish(run_id, pubsub.encode_frame(live_header(opt, run_id, pubsub.KIND_SNAPSHOT), current))
-                    if snapshots % keyframe_every == 0:
-                        seq += 1
-                        store.add_frame(conn, run_id, seq, "keyframe", current, frame_metrics(opt, current, pop, nda, india, best=False))
-                if stopped_by_time:
-                    break
+
+            def drive(stepper: Annealer, view: Annealer, current: Callable[[], NDArray[np.integer]]) -> None:
+                """Step `stepper` until it is done, the run is cancelled or the time is up, publishing what `view`
+                shows (the stepper itself, or a fine-grid view of a coarse stepper) about every `snapshot_s`."""
+                nonlocal seq, snapshots, last, cancelled, stopped_by_time, repaired_after
+                while not stepper.done:
+                    if cancelled or stopped_by_time:
+                        break
+                    if bus.cancelled(run_id):
+                        cancelled = True
+                        break
+                    stepper.step()
+                    now = time.monotonic()
+                    if repaired_after is None and stepper.feasible_step is not None and not stepper.started_feasible:
+                        repaired_after = now - began
+                    due = (
+                        (stepper.step_index + stepper.step_offset) % snapshot_steps == 0
+                        if snapshot_steps
+                        else now - last >= snapshot_s
+                    ) or stepper.done
+                    if now > deadline and not stepper.done:
+                        stopped_by_time = True
+                    if due or stopped_by_time:
+                        last = now
+                        snapshots += 1
+                        shown = current()
+                        if view is not stepper:
+                            _show_coarse_stage(view, stepper, shown)
+                        bus.publish(run_id, pubsub.encode_frame(live_header(view, run_id, pubsub.KIND_SNAPSHOT), shown))
+                        if snapshots % keyframe_every == 0:
+                            seq += 1
+                            store.add_frame(conn, run_id, seq, "keyframe", shown, frame_metrics(view, shown, pop, nda, india, best=False))
+                    if stopped_by_time:
+                        break
+
+            coarse_seconds = 0.0
+            if stage is not None:
+                began_coarse = time.monotonic()
+                drive(stage.opt, opt, lambda: stage.co.up(stage.opt.state.assignment))
+                coarse_seconds = time.monotonic() - began_coarse
+                opt, coarse_info = _finish_coarse(stage, opt, run, neighbours, pop, nda, india, groups, initial, parents, params, coarse_seconds)
+            drive(opt, opt, lambda: opt.state.assignment.copy())
             best = opt.best_assignment.copy()
             final = frame_metrics(opt, best, pop, nda, india, best=True)
             final["run"]["cancelled"] = cancelled
-            final["run"]["steps_done"] = opt.step_index
+            final["run"]["steps_done"] = opt.step_index + opt.step_offset
             final["run"]["repair"] = {**opt.metrics()["repair"], "seconds": repaired_after}
+            if coarse_info is not None:
+                final["run"]["coarse"] = coarse_info
+                if coarse_info["used"] and opt.started_feasible and coarse_info["repair"]["feasible_step"] is not None:
+                    # the plan came inside the tolerance during the coarse stage
+                    final["run"]["repair"] = {**coarse_info["repair"], "seconds": repaired_after}
             final["run"]["stopped_by_time"] = stopped_by_time
             final["run"]["time_limit_seconds"] = time_limit_s
             note = None if final["run"]["feasible"] else _note(final["run"]["failing"], params.tolerance)
             if stopped_by_time:
-                stopped = f"Stopped at the {time_limit_s:.0f} s time limit after {opt.step_index} of {params.steps} steps"
+                stopped = f"Stopped at the {time_limit_s:.0f} s time limit after {opt.step_index + opt.step_offset} of {params.steps} steps"
                 note = f"{stopped}. {note}" if note else f"{stopped}; this is the best plan found so far."
+            if coarse_info is not None and not coarse_info["used"]:
+                skipped = f"Coarse-to-fine was not used ({coarse_info['reason']}); the run searched at the fine resolution."
+                note = f"{note}. {skipped}" if note else skipped
             final["run"]["note"] = note
             final["run"]["keyframes"] = seq
             return {
@@ -353,7 +516,7 @@ def optimize_run(run_id: int, time_limit_s: float) -> dict[str, Any]:
                     "best_mean_median": final["mean_median"],
                     "feasible": final["run"]["feasible"],
                     "objective_value": final["run"]["objective_value"],
-                    "step": opt.step_index,
+                    "step": opt.step_index + opt.step_offset,
                     "kept_area_mean": float(np.nanmean(opt.kept_area(best))),
                     "per_district": {
                         "population": _rounded(np.asarray(final["districts"]["population"])),
@@ -365,7 +528,7 @@ def optimize_run(run_id: int, time_limit_s: float) -> dict[str, Any]:
                     "min_deviation": final["population"]["min_deviation"],
                     "note": final["run"]["note"],
                     "stopped_by_time": stopped_by_time,
-                    "repair": opt.metrics()["repair"],
+                    "repair": final["run"]["repair"],
                 },
             }
         finally:

@@ -53,7 +53,7 @@ def test_job_stores_a_valid_plan_and_marks_done(conn, scenario):
     assert sorted(set(assignment.tolist())) == list(range(12))
     assert sum(m["seats"].values()) == 12
     assert m["population"]["max_deviation"] <= 0.1 + 1e-9 and m["population"]["min_deviation"] >= -0.1 - 1e-9
-    assert m["plan"]["method"] == "recursive_tree_part"
+    assert m["plan"]["method"] == "bisection"  # the default draw since Milestone 7
 
 
 def test_job_metrics_match_a_recomputation_from_the_assignment(client, conn, scenario):

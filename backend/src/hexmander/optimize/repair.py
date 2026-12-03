@@ -20,13 +20,13 @@ finds nothing to move the threshold is halved, down to a fraction of a percent o
 Nothing here looks at votes, and while the repair is running nothing else changes the plan: a step in which the repair
 has no move to make (the cooldown, COOLDOWN steps after a sweep found nothing to move) is spent idle (`repair_idle` in
 the run's counts) and not on a search move, and the flips of the hybrid search wait until the plan is feasible. So the
-repaired plan, and the step at which it becomes feasible, are the same whichever objective and party the search has,
-as long as the repair itself finishes the job. (Before this was true only of the repair's own moves: the cooldown steps
-ran ordinary, objective-dependent search moves. On UP with 403 seats + 100 new seats, favour NDA became feasible at step
-2,165 and favour INDIA at 2,168, with 164 and 165 NDA seats; the README gives the numbers after the change.) When the
-repair gives up (no lower total excess for five sweeps), the ramp of anneal.py finishes the repair with ordinary search
-moves, which do depend on the objective: this happened on a BR assembly start with 5 districts left out of tolerance
-(step 3,143), and the plans at the moment of feasibility then differ a little between objectives.
+repaired plan, and the step at which it becomes feasible, are the same whichever objective and party the search has.
+(Before this was true only of the repair's own moves: the cooldown steps ran ordinary, objective-dependent search
+moves. On UP with 403 seats + 100 new seats, favour NDA became feasible at step 2,165 and favour INDIA at 2,168, with
+164 and 165 NDA seats.) When the repair gives up (no lower total excess for five sweeps) the ramp of anneal.py finishes
+the job; it moves population by the same kind of search move but, from the moment the repair gave up until the plan is
+feasible, the seat score and the compactness penalty count for nothing (`seat_scale`), so the plan at feasibility is still
+the same for every objective. Flips and recom moves start at the step the plan becomes feasible.
 """
 
 import heapq

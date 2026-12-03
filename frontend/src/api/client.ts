@@ -1,3 +1,4 @@
+import { decodeFrame, type LiveFrame } from '../lib/live'
 import type { Defaults, Limits, ScenarioParams } from '../lib/params'
 
 export interface GridSummary {
@@ -211,6 +212,9 @@ export interface RepairInfo {
   /** The plan's efficiency gap and mean-median difference when it first came inside the tolerance. */
   feasible_efficiency_gap?: number | null
   feasible_mean_median?: number | null
+  /** Shape numbers of the starting plan and of the plan when it first came inside the tolerance. */
+  start_compactness?: { cut_edges: number; mean_polsby_popper: number } | null
+  feasible_compactness?: { cut_edges: number; mean_polsby_popper: number } | null
   seconds?: number | null
 }
 
@@ -238,6 +242,8 @@ export interface RunInfo {
   time_limit_seconds?: number
   /** The start was outside the tolerance: the step at which it first came inside, and the seats it had then. */
   repair?: RepairInfo
+  /** Coarse-to-fine runs: whether the coarse stage was used and how the steps were split. */
+  coarse?: { used: boolean; reason?: string; coarse_steps?: number; fine_steps?: number; coarse_cells?: number; coarse_seconds?: number }
   note?: string | null
 }
 
@@ -393,7 +399,9 @@ export interface OptimiseRequest {
   k: number
   compactnessWeight: number
   compactness: 'cut_edges' | 'polsby_popper'
-  proposal: 'pair_recom' | 'recom'
+  proposal: 'hybrid' | 'pair_recom' | 'recom'
+  /** Search first on the grid one resolution coarser, then refine at the full one. */
+  coarse?: boolean
   tolerance: number
   /** Districts to add to the starting plan before the search. */
   newSeats: number
@@ -426,6 +434,7 @@ export async function createOptimisation(r: OptimiseRequest, signal: AbortSignal
       compactness_weight: r.compactnessWeight,
       compactness: r.compactness,
       proposal: r.proposal,
+      coarse: r.coarse ? true : undefined,
       new_seats: r.newSeats,
       time_limit_seconds: r.timeLimitSeconds,
       fair_mean_median: r.objective === 'fair' ? (r.fairMeanMedian ?? false) : undefined,
@@ -441,4 +450,123 @@ export async function createOptimisation(r: OptimiseRequest, signal: AbortSignal
 
 export async function cancelRun(id: number): Promise<RunView> {
   return (await request(`/runs/${id}/cancel`, { method: 'POST' })).json() as Promise<RunView>
+}
+
+/** One stored frame of a run, as listed by GET /runs/{id}/frames. */
+export interface FrameInfo {
+  seq: number
+  kind: 'initial' | 'keyframe' | 'final'
+  step: number
+  seats: SeatCounts
+  objective_value: number | null
+  feasible: boolean | null
+  districts: number
+  failing: number
+}
+
+export const fetchFrames = (runId: number, signal?: AbortSignal) => getJson<FrameInfo[]>(`/runs/${runId}/frames`, signal)
+
+/** One stored frame as a live frame (header and assignment), the same decoder as the live socket. */
+export async function fetchLiveFrame(runId: number, seq: number, signal?: AbortSignal): Promise<LiveFrame> {
+  return decodeFrame(await (await request(`/runs/${runId}/frames/${seq}/live`, { signal })).arrayBuffer())
+}
+
+export type CompareRole = 'favour_nda' | 'fair' | 'favour_india'
+export const COMPARE_ROLES: readonly CompareRole[] = ['favour_nda', 'fair', 'favour_india']
+
+/** The headline metrics of a run's latest stored plan. */
+export interface CompareMetrics {
+  seats: SeatCounts
+  vote_share: { NDA: number | null; INDIA: number | null }
+  efficiency_gap: number | null
+  mean_median?: number | null
+  competitive_seats: number
+  compactness?: CompactnessScore
+}
+
+export interface CompareRun {
+  id: number
+  objective: CompareRole
+  status: RunStatus
+  error: string | null
+  created_at: string
+  started_at: string | null
+  finished_at: string | null
+  seconds: number | null
+  frame: { seq: number; kind: string } | null
+  step: number | null
+  steps: number | null
+  feasible: boolean | null
+  note: string | null
+  initial_seats: SeatCounts | null
+  metrics: CompareMetrics | null
+}
+
+export interface CompareView {
+  id: number
+  scenario_id: number
+  state: string
+  res: number
+  status: RunStatus
+  seats: number
+  base_seats: number
+  new_seats: number
+  tolerance: number | null
+  seed: number
+  steps: number | null
+  initial_plan: RunView['initial_plan']
+  start: { seats: SeatCounts; districts: number } | null
+  created_at: string
+  notice: string
+  runs: Record<CompareRole, CompareRun>
+}
+
+export interface CompareListItem extends Omit<CompareView, 'runs'> {
+  runs: Record<CompareRole, { id: number; status: RunStatus; step: number | null; steps: number | null }>
+}
+
+/** What POST /compare takes: the settings of POST /runs except the objective. */
+export interface CompareRequest {
+  scenarioId: number
+  start: OptStart
+  params: Omit<OptimiseRequest, 'scenarioId' | 'start' | 'objective'>
+}
+
+export async function createCompare({ scenarioId, start, params: r }: CompareRequest, signal: AbortSignal): Promise<CompareView> {
+  const response = await request('/compare', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      scenario_id: scenarioId,
+      initial_plan: start.kind === 'random' ? { kind: 'random' } : start,
+      seats: start.kind === 'random' ? start.seats : undefined,
+      tolerance: r.tolerance,
+      seed: r.seed,
+      steps: r.steps,
+      temp_start: r.tempStart,
+      temp_end: r.tempEnd,
+      schedule: r.schedule,
+      k: r.k,
+      compactness_weight: r.compactnessWeight,
+      compactness: r.compactness,
+      proposal: r.proposal,
+      coarse: r.coarse ? true : undefined,
+      new_seats: r.newSeats,
+      time_limit_seconds: r.timeLimitSeconds,
+      reserve_sc: r.reservation.sc,
+      reserve_st: r.reservation.st,
+      reservation_objective: r.reservationObjective ? true : undefined,
+      reservation_weight: r.reservationObjective ? r.reservationWeight : undefined,
+    }),
+    signal,
+  })
+  return (await response.json()) as CompareView
+}
+
+export const fetchCompare = (id: number, signal?: AbortSignal) => getJson<CompareView>(`/compare/${id}`, signal)
+
+export const fetchCompares = (signal?: AbortSignal) => getJson<CompareListItem[]>('/compare?limit=20', signal)
+
+export async function cancelCompare(id: number): Promise<CompareView> {
+  return (await request(`/compare/${id}/cancel`, { method: 'POST' })).json() as Promise<CompareView>
 }

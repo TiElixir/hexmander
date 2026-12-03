@@ -116,3 +116,53 @@ def stored_header_metrics(metrics: dict[str, Any]) -> dict[str, Any]:
     """The `metrics` block of a header, taken from the metrics stored with a frame (same keys and shapes as the block a
     live snapshot carries)."""
     return {k: metrics[k] for k in HEADER_METRICS if k in metrics}
+
+
+def stored_frame(
+    run_id: int,
+    status: str,
+    metrics: dict[str, Any],
+    blob: bytes | None,
+    kind: str = KIND_FINAL,
+    extra: dict[str, Any] | None = None,
+) -> bytes:
+    """A stored frame (or the stored final plan of a run) as one wire frame, built from what is in `run_results`: the
+    header of a live frame, so a client decodes a replayed frame with the code that decodes a live one. `blob` is the
+    compressed assignment; None is a run that has no plan (a failed run), whose header carries the error."""
+    from hexmander.districting import store  # not at import: store does not need Redis
+
+    header: dict[str, Any] = {"v": 1, "kind": kind, "status": status, "run_id": run_id, **(extra or {})}
+    if blob is None:
+        header["error"] = metrics.get("error")
+        return encode_frame(header, None)
+    info = metrics["run"]
+    header.update(
+        n=len(store.unpack_assignment(blob)),
+        districts=len(metrics["districts"]["population"]),
+        base_districts=info.get("base_seats"),
+        new_seats=info.get("new_seats", 0),
+        parents=info.get("parents", []),
+        steps=info["steps"],
+        step=info.get("steps_done", info["step"]),
+        objective=info["objective"],
+        objective_value=info["objective_value"],
+        seats=metrics["seats"],
+        metrics=stored_header_metrics(metrics),
+        best_objective_value=info["objective_value"],
+        best_efficiency_gap=metrics.get("efficiency_gap"),
+        best_mean_median=metrics.get("mean_median"),
+        initial_seats=info["initial_seats"],
+        feasible=info["feasible"],
+        note=info.get("note"),
+        stopped_by_time=info.get("stopped_by_time", False),
+        repair=info.get("repair"),
+        out_of_tolerance=[f["district"] for f in info["failing"]],
+        max_deviation=metrics["population"]["max_deviation"],
+        min_deviation=metrics["population"]["min_deviation"],
+        per_district={
+            "population": np.round(metrics["districts"]["population"]).astype(np.int64).tolist(),
+            **votes_block(np.asarray(metrics["districts"]["nda"]), np.asarray(metrics["districts"]["india"])),
+            "kept_area": [None if v is None else round(v, 4) for v in info["kept_area"]],
+        },
+    )
+    return encode_frame(header, store.unpack_assignment(blob))

@@ -1,4 +1,5 @@
 import logging
+import os
 from typing import Any
 
 from arq import func
@@ -9,7 +10,10 @@ from hexmander.worker import runs
 from hexmander.worker.tasks import execute_run, ping
 
 log = logging.getLogger("hexmander.worker")
-POOL_SIZE = 2
+# One job and one child process per run. A compare queues three runs at once, so there must be at least three
+# slots; the fourth keeps a single run or an initial plan from waiting behind a whole compare.
+POOL_SIZE = int(os.environ.get("HEXMANDER_WORKER_JOBS", "4"))
+assert POOL_SIZE >= 3, "HEXMANDER_WORKER_JOBS must be at least 3 so that a compare's three runs can run together"
 
 
 def _warm_up() -> None:

@@ -18,6 +18,8 @@ interface Props {
   entries: Record<string, HexEntry>
   onRetryHexes: () => void
   basemap: Basemap
+  /** The switch between the map and the compare view, under the title. */
+  nav?: ReactNode
   children?: ReactNode
 }
 
@@ -31,6 +33,7 @@ export default function Panel({
   entries,
   onRetryHexes,
   basemap,
+  nav,
   children,
 }: Props) {
   const options: Option[] =
@@ -50,6 +53,7 @@ export default function Panel({
         <p className="mt-1 text-sm text-ink-muted">
           Gerrymandering simulator for Uttar Pradesh and Bihar. Hover a hex for its groups and expected votes.
         </p>
+        {nav && <div className="mt-3">{nav}</div>}
       </header>
 
       {states.status === 'loading' && <p role="status">Loading states…</p>}

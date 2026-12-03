@@ -11,7 +11,7 @@ from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse
 
 from hexmander.api import ws
-from hexmander.api.routes import plans, runs, scenarios, states
+from hexmander.api.routes import compare, plans, runs, scenarios, states
 from hexmander.config import get_settings
 from hexmander.db import make_pool
 
@@ -33,6 +33,7 @@ app.include_router(states.router)
 app.include_router(scenarios.router)
 app.include_router(plans.router)
 app.include_router(runs.router)
+app.include_router(compare.router)
 app.include_router(ws.router)
 
 

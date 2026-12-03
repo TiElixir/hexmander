@@ -114,8 +114,10 @@ class Flipper:
             return HEX_PP * c / ((HEX_SIDES * c - ds + r) ** 2)
 
         def waste(nn: float, ii: float) -> float:
-            h = (nn + ii) / 2
-            return (ii - h if ii > nn else ii) - (nn - h if nn > ii else nn)
+            """metrics.soft_wasted_gap of one district."""
+            t = nn + ii
+            p = sigmoid((nn - ii) / t / k) if t > 0 else 0.5
+            return (ii - nn) + t / 2 * (2 * p - 1)
 
         def share(nn: float, ii: float) -> float:
             t = nn + ii

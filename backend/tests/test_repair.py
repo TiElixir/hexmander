@@ -100,3 +100,19 @@ def test_a_repair_that_makes_no_progress_hands_over_to_the_ramp_and_the_run_stil
         opt.step()
     assert opt.repair is None and opt.counts["repair_moves"] == 0
     assert opt.metrics()["feasible"]
+
+
+def test_when_the_repair_gives_up_the_plan_at_feasibility_is_still_the_same_for_every_objective(monkeypatch):
+    from hexmander.optimize.repair import Repair
+
+    monkeypatch.setattr(Repair, "next_move", lambda self, state: None)
+    inst = make_instance((1, 2, 4, 5), seed=7)
+    plans = {}
+    for objective in ("favour_nda", "favour_india", "fair"):
+        opt = Annealer()
+        opt.init(inst, params(objective=objective, steps=900, ramp_fraction=0.4))
+        while not opt.locked and not opt.done:
+            opt.step()
+        assert opt.locked and opt.repair is None and opt.gave_up_repair
+        plans[objective] = (opt.step_index, opt.state.assignment.tolist())
+    assert plans["favour_nda"] == plans["favour_india"] == plans["fair"]

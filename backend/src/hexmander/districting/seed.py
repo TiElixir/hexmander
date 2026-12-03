@@ -1,4 +1,7 @@
-"""The initial plan: how many districts a scenario allows, and gerrychain's recursive_tree_part to draw one."""
+"""The initial plan: how many districts a scenario allows, and a random plan drawn by recursive bisection of random
+spanning trees (districting/bisect.py). gerrychain's recursive_tree_part, the first implementation, is still here as
+`method="recursive_tree_part"`; it is about 200 times slower at 403 seats, and is also what a draw falls back to when
+bisection cannot cut (districts of a few dozen hexes under a tight tolerance)."""
 
 import random
 import time
@@ -15,6 +18,7 @@ from gerrychain.tree import bipartition_tree
 from numpy.typing import NDArray
 
 from hexmander.districting import graph as graphs
+from hexmander.districting.bisect import BisectError, bisect_plan
 
 MIN_SEATS = 2
 HEXES_PER_DISTRICT = 20  # a district needs at least this many hexes on average
@@ -22,7 +26,10 @@ TOLERANCE_MIN = 0.01
 TOLERANCE_MAX = 0.30
 DEFAULT_TOLERANCE = 0.10
 MAX_ATTEMPTS = 3  # whole plans; each draws fresh spanning trees
-CUT_ATTEMPTS = 200  # spanning trees tried for one district before the plan is abandoned
+CUT_ATTEMPTS = 200  # spanning trees tried for one district before the plan is abandoned (recursive_tree_part only)
+BISECTION = "bisection"
+RECURSIVE_TREE_PART = "recursive_tree_part"
+METHODS = (BISECTION, RECURSIVE_TREE_PART)
 
 
 class PlanError(Exception):
@@ -100,6 +107,7 @@ class Plan:
     assignment: NDArray[np.uint16]  # district of each hex, idx order, numbered by the lowest idx in each
     attempts: int
     seconds: float
+    method: str = BISECTION
 
 
 def _renumber(flips: dict[Any, Any], n: int, seats: int) -> NDArray[np.uint16]:
@@ -108,6 +116,12 @@ def _renumber(flips: dict[Any, Any], n: int, seats: int) -> NDArray[np.uint16]:
     raw = np.empty(n, dtype=np.int64)
     for node, part in flips.items():
         raw[node] = part
+    return _number_by_lowest_hex(raw, seats)
+
+
+def _number_by_lowest_hex(raw: NDArray[np.integer], seats: int) -> NDArray[np.uint16]:
+    """Districts numbered by their lowest hex idx, which only makes the numbering stable."""
+    n = len(raw)
     first = np.full(seats, n, dtype=np.int64)
     np.minimum.at(first, raw, np.arange(n))
     order = np.argsort(first, kind="stable")
@@ -150,46 +164,60 @@ def initial_plan(
     *,
     max_attempts: int = MAX_ATTEMPTS,
     deadline: float | None = None,
+    method: str = BISECTION,
 ) -> Plan:
     """Split the graph into `seats` contiguous districts within `tolerance` of equal population.
 
-    Deterministic: a seeded random.Random is passed to recursive_tree_part, so the same graph, seats, tolerance and
-    seed give the same plan. Raises PlanError (with a message for the user) when no attempt succeeds.
-    `deadline` is a time.monotonic() value.
+    Deterministic: the same graph, seats, tolerance, seed and method give the same plan. `method` is `bisection`
+    (default, districting/bisect.py, with `recursive_tree_part` as the fallback) or gerrychain's `recursive_tree_part` alone. Every plan is checked (`check_plan`)
+    before it is returned; one that fails counts as a failed attempt. Raises PlanError (with a message for the user)
+    when no attempt succeeds. `deadline` is a time.monotonic() value.
     """
+    if method not in METHODS:
+        raise ValueError(f"method must be one of {METHODS}")
     n = graph.number_of_nodes()
     if seats < MIN_SEATS:
         raise PlanError(f"at least {MIN_SEATS} districts are needed")
     if n < seats:
         raise PlanError(f"{seats} districts cannot be drawn on {n} hexes")
-    total = sum(d[graphs.POPULATION] for _, d in graph.nodes(data=True))
+    population = np.array([graph.nodes[i][graphs.POPULATION] for i in range(n)], dtype=np.float64)
     cut = partial(bipartition_tree, max_attempts=CUT_ATTEMPTS)
     edges = graphs.edge_array(graph)
     started = time.monotonic()
     last = "no balanced cut was found"
-    for attempt in range(max_attempts):
-        if deadline is not None and time.monotonic() > deadline:
-            raise PlanTimeout("the time limit was reached before a plan was found")
-        try:
-            flips = recursive_tree_part(
-                Graph.from_networkx(graph),
-                list(range(seats)),
-                total / seats,
-                graphs.POPULATION,
-                tolerance,
-                bipartition_tree_fn=cut,
-                rng=random.Random(f"hexmander/initial/{seed}/{attempt}"),
-            )
-        except PlanError:
-            raise
-        except Exception as exc:  # gerrychain raises RuntimeError and PopulationBalanceError when it gives up
-            last = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
-            continue
-        assignment = _renumber(flips, n, seats)
-        problem = check_plan(graph, assignment, seats, tolerance, edges)
-        if problem is None:
-            return Plan(assignment, attempt + 1, time.monotonic() - started)
-        last = problem
+    # bisection first; if it cannot cut (districts of a few dozen hexes under a tight tolerance) the slower method has
+    # its turn, so nothing that could be drawn before cannot be drawn now
+    for how in (BISECTION, RECURSIVE_TREE_PART) if method == BISECTION else (method,):
+        for attempt in range(max_attempts):
+            if deadline is not None and time.monotonic() > deadline:
+                raise PlanTimeout("the time limit was reached before a plan was found")
+            try:
+                if how == BISECTION:
+                    raw = bisect_plan(edges, population, seats, tolerance, seed, attempt)
+                    assignment = _number_by_lowest_hex(raw, seats)
+                else:
+                    flips = recursive_tree_part(
+                        Graph.from_networkx(graph),
+                        list(range(seats)),
+                        float(population.sum()) / seats,
+                        graphs.POPULATION,
+                        tolerance,
+                        bipartition_tree_fn=cut,
+                        rng=random.Random(f"hexmander/initial/{seed}/{attempt}"),
+                    )
+                    assignment = _renumber(flips, n, seats)
+            except PlanError:
+                raise
+            except BisectError as exc:
+                last = str(exc)
+                continue
+            except Exception as exc:  # gerrychain raises RuntimeError and PopulationBalanceError when it gives up
+                last = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+                continue
+            problem = check_plan(graph, assignment, seats, tolerance, edges)
+            if problem is None:
+                return Plan(assignment, attempt + 1, time.monotonic() - started, how)
+            last = problem
     raise PlanError(
         f"no plan with {seats} districts within {tolerance:.0%} population tolerance was found after "
         f"{max_attempts} attempts ({last}). Try fewer districts or a looser tolerance"
